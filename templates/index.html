@@ -1,0 +1,782 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ app_name }} – Server Health Monitoring Dashboard</title>
+    <meta name="description" content="{{ app_name }} – monitor CPU, memory, disk, network, availability and alerts across your server infrastructure.">
+    <link rel="icon" type="image/svg+xml" href="/static/images/logo.svg">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+<div class="app">
+
+    <!-- ================================================================
+         SIDEBAR
+         ================================================================ -->
+    <aside class="sidebar" id="sidebar" aria-label="Main navigation">
+        <div class="sidebar-brand">
+            <img src="/static/images/logo.svg" alt="" class="brand-logo" width="36" height="36">
+            <div>
+                <div class="brand-name">{{ app_name }}</div>
+                <div class="brand-subtitle">Infrastructure Monitoring</div>
+            </div>
+        </div>
+
+        <nav class="sidebar-nav">
+            <div class="nav-label">Monitoring</div>
+            <a href="#/overview" class="nav-link" data-nav="overview">
+                <i data-lucide="layout-dashboard"></i><span>Overview</span>
+            </a>
+            <a href="#/servers" class="nav-link" data-nav="servers">
+                <i data-lucide="server"></i><span>Servers</span>
+            </a>
+            <a href="#/performance" class="nav-link" data-nav="performance">
+                <i data-lucide="activity"></i><span>Performance</span>
+            </a>
+            <a href="#/alerts" class="nav-link" data-nav="alerts">
+                <i data-lucide="bell-ring"></i><span>Alerts</span>
+                <span class="nav-badge hidden" id="navAlertBadge">0</span>
+            </a>
+            <div class="nav-label">System</div>
+            <a href="#/settings" class="nav-link" data-nav="settings">
+                <i data-lucide="settings"></i><span>Settings</span>
+            </a>
+        </nav>
+
+        <div class="sidebar-footer">
+            <div class="system-status" id="systemStatus">
+                <span class="status-dot status-dot--pulse" id="systemStatusDot"></span>
+                <div>
+                    <div class="system-status-text" id="systemStatusText">All Systems Operational</div>
+                    <div class="system-status-version">Version v{{ app_version }}</div>
+                </div>
+            </div>
+        </div>
+    </aside>
+    <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+
+    <!-- ================================================================
+         MAIN AREA
+         ================================================================ -->
+    <div class="main">
+
+        <!-- TOP NAVIGATION BAR -->
+        <header class="topbar">
+            <button class="icon-btn menu-toggle" id="menuToggle" aria-label="Open navigation">
+                <i data-lucide="menu"></i>
+            </button>
+
+            <div class="topbar-title">
+                <nav class="breadcrumb" id="breadcrumb" aria-label="Breadcrumb"></nav>
+                <h1 id="pageTitle">Overview</h1>
+            </div>
+
+            <div class="topbar-search" id="searchWrap">
+                <i data-lucide="search" class="search-icon"></i>
+                <input type="search" id="globalSearch" placeholder="Search servers by name, IP or ID…" autocomplete="off" aria-label="Search servers">
+                <kbd class="search-kbd">/</kbd>
+                <div class="dropdown search-results" id="searchResults"></div>
+            </div>
+
+            <div class="topbar-actions">
+                <div class="last-updated" title="Last successful data refresh">
+                    <i data-lucide="clock-3"></i>
+                    <span>Updated <strong id="lastUpdated">—</strong></span>
+                </div>
+
+                <button class="icon-btn" id="topRefreshBtn" data-action="refresh" aria-label="Refresh data" title="Refresh data">
+                    <i data-lucide="refresh-cw"></i>
+                </button>
+
+                <div class="dropdown-wrap">
+                    <button class="icon-btn" id="notifBtn" aria-label="Notifications" title="Notifications">
+                        <i data-lucide="bell"></i>
+                        <span class="icon-badge hidden" id="notifBadge">0</span>
+                    </button>
+                    <div class="dropdown notif-panel" id="notifPanel">
+                        <div class="dropdown-header">
+                            <span>Active alerts</span>
+                            <span class="pill pill--muted" id="notifCount">0</span>
+                        </div>
+                        <div class="notif-list" id="notifList">
+                            <div class="empty-mini">Loading alerts…</div>
+                        </div>
+                        <a href="#/alerts" class="dropdown-footer">View all alerts <i data-lucide="arrow-right"></i></a>
+                    </div>
+                </div>
+
+                <div class="dropdown-wrap">
+                    <button class="profile-btn" id="profileBtn" aria-label="Administrator menu">
+                        <span class="avatar">AD</span>
+                        <i data-lucide="chevron-down" class="profile-caret"></i>
+                    </button>
+                    <div class="dropdown profile-panel" id="profilePanel">
+                        <div class="profile-head">
+                            <span class="avatar avatar--lg">AD</span>
+                            <div>
+                                <div class="profile-name">Administrator</div>
+                                <div class="profile-role">Infrastructure Admin</div>
+                            </div>
+                        </div>
+                        <a href="#/settings" class="dropdown-item"><i data-lucide="sliders-horizontal"></i> Dashboard settings</a>
+                        <a href="/docs" target="_blank" rel="noopener" class="dropdown-item"><i data-lucide="book-open"></i> API documentation</a>
+                    </div>
+                </div>
+            </div>
+        </header>
+
+        <main class="content" id="content">
+            <div class="page-error hidden" id="pageError" role="alert">
+                <i data-lucide="wifi-off"></i>
+                <div>
+                    <strong>Unable to load data</strong>
+                    <span id="pageErrorText">The monitoring backend did not respond.</span>
+                </div>
+                <button class="btn btn--sm btn--ghost" data-action="refresh">Retry</button>
+            </div>
+
+            <!-- ============================================================
+                 PAGE 1: OVERVIEW
+                 ============================================================ -->
+            <section class="page" id="page-overview" data-page="overview">
+                <div class="page-header">
+                    <div>
+                        <h2>Infrastructure Overview</h2>
+                        <p>Monitor your server infrastructure, resource utilization and system health from one place.</p>
+                    </div>
+                    <div class="page-header-actions">
+                        <div class="clock">
+                            <i data-lucide="calendar-clock"></i>
+                            <span id="overviewClock">—</span>
+                        </div>
+                        <button class="btn btn--primary" data-action="refresh">
+                            <i data-lucide="refresh-cw"></i> Refresh
+                        </button>
+                    </div>
+                </div>
+
+                <!-- A. Summary cards -->
+                <div class="grid grid--4">
+                    <article class="stat-card">
+                        <div class="stat-icon stat-icon--blue"><i data-lucide="server"></i></div>
+                        <div class="stat-body">
+                            <span class="stat-label">Total Servers</span>
+                            <span class="stat-value skeleton" id="ovTotal">—</span>
+                            <span class="stat-desc" id="ovTotalDesc">Registered servers under monitoring</span>
+                        </div>
+                    </article>
+                    <article class="stat-card">
+                        <div class="stat-icon stat-icon--green"><i data-lucide="circle-check"></i></div>
+                        <div class="stat-body">
+                            <span class="stat-label"><span class="status-dot status-dot--green"></span>Online Servers</span>
+                            <span class="stat-value skeleton" id="ovOnline">—</span>
+                            <span class="stat-desc" id="ovOnlineDesc">Availability —</span>
+                        </div>
+                    </article>
+                    <article class="stat-card">
+                        <div class="stat-icon stat-icon--red"><i data-lucide="circle-x"></i></div>
+                        <div class="stat-body">
+                            <span class="stat-label"><span class="status-dot status-dot--red"></span>Offline Servers</span>
+                            <span class="stat-value skeleton" id="ovOffline">—</span>
+                            <span class="stat-desc" id="ovOfflineDesc">Servers not sending heartbeats</span>
+                        </div>
+                    </article>
+                    <article class="stat-card">
+                        <div class="stat-icon stat-icon--orange"><i data-lucide="triangle-alert"></i></div>
+                        <div class="stat-body">
+                            <span class="stat-label">Active Alerts</span>
+                            <span class="stat-value skeleton" id="ovAlerts">—</span>
+                            <span class="stat-desc" id="ovAlertsDesc">Unresolved alerts</span>
+                        </div>
+                    </article>
+                </div>
+
+                <!-- B. Resource utilization -->
+                <div class="section-title">
+                    <h3>Resource Utilization</h3>
+                    <span class="section-hint">Average across online servers</span>
+                </div>
+                <div class="grid grid--3">
+                    <article class="resource-card" id="res-cpu">
+                        <div class="resource-head">
+                            <div class="resource-name"><span class="res-icon res-icon--blue"><i data-lucide="cpu"></i></span>CPU Usage</div>
+                            <span class="badge" data-role="status">—</span>
+                        </div>
+                        <div class="resource-value"><span data-role="value" class="skeleton">—</span><small>%</small></div>
+                        <div class="progress"><div class="progress-bar" data-role="bar"></div></div>
+                        <div class="resource-foot" data-role="foot">Normal below 70% · Critical above 85%</div>
+                    </article>
+                    <article class="resource-card" id="res-memory">
+                        <div class="resource-head">
+                            <div class="resource-name"><span class="res-icon res-icon--purple"><i data-lucide="memory-stick"></i></span>Memory Usage</div>
+                            <span class="badge" data-role="status">—</span>
+                        </div>
+                        <div class="resource-value"><span data-role="value" class="skeleton">—</span><small>%</small></div>
+                        <div class="progress"><div class="progress-bar" data-role="bar"></div></div>
+                        <div class="resource-foot" data-role="foot">Normal below 75% · Critical above 90%</div>
+                    </article>
+                    <article class="resource-card" id="res-disk">
+                        <div class="resource-head">
+                            <div class="resource-name"><span class="res-icon res-icon--cyan"><i data-lucide="hard-drive"></i></span>Disk Usage</div>
+                            <span class="badge" data-role="status">—</span>
+                        </div>
+                        <div class="resource-value"><span data-role="value" class="skeleton">—</span><small>%</small></div>
+                        <div class="progress"><div class="progress-bar" data-role="bar"></div></div>
+                        <div class="resource-foot" data-role="foot">Normal below 80% · Critical above 90%</div>
+                    </article>
+                </div>
+
+                <!-- C. Performance overview -->
+                <div class="section-title">
+                    <h3>Performance Overview</h3>
+                    <span class="section-hint">Last 1 hour · all servers</span>
+                </div>
+                <div class="grid grid--3">
+                    <article class="card chart-card">
+                        <div class="card-head">
+                            <div><h4>CPU Utilization</h4><span class="card-sub">Fleet average (%)</span></div>
+                            <span class="chart-current" id="ovCpuNow">—</span>
+                        </div>
+                        <div class="chart-box"><canvas id="ovCpuChart"></canvas></div>
+                    </article>
+                    <article class="card chart-card">
+                        <div class="card-head">
+                            <div><h4>Memory Utilization</h4><span class="card-sub">Fleet average (%)</span></div>
+                            <span class="chart-current" id="ovMemNow">—</span>
+                        </div>
+                        <div class="chart-box"><canvas id="ovMemChart"></canvas></div>
+                    </article>
+                    <article class="card chart-card">
+                        <div class="card-head">
+                            <div><h4>Network Traffic</h4><span class="card-sub">Total throughput (Mbps)</span></div>
+                            <span class="chart-current" id="ovNetNow">—</span>
+                        </div>
+                        <div class="chart-box"><canvas id="ovNetChart"></canvas></div>
+                    </article>
+                </div>
+
+                <!-- D. Server health overview -->
+                <article class="card table-card">
+                    <div class="card-head">
+                        <div><h4>Server Health Overview</h4><span class="card-sub">Live status of every monitored server</span></div>
+                        <a href="#/servers" class="btn btn--ghost btn--sm">All servers <i data-lucide="arrow-right"></i></a>
+                    </div>
+                    <div class="table-wrap">
+                        <table class="table">
+                            <thead>
+                            <tr>
+                                <th>Server Name</th>
+                                <th>IP Address</th>
+                                <th>Operating System</th>
+                                <th>CPU</th>
+                                <th>Memory</th>
+                                <th>Disk</th>
+                                <th>Status</th>
+                                <th class="th-action">Action</th>
+                            </tr>
+                            </thead>
+                            <tbody id="ovServerTable">
+                            <tr class="row-loading"><td colspan="8"><span class="spinner"></span> Loading servers…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </article>
+
+                <!-- E. Recent alerts -->
+                <article class="card">
+                    <div class="card-head">
+                        <div><h4>Recent Alerts</h4><span class="card-sub">Latest five alerts across the infrastructure</span></div>
+                        <a href="#/alerts" class="btn btn--ghost btn--sm">View All Alerts <i data-lucide="arrow-right"></i></a>
+                    </div>
+                    <div class="alert-list" id="ovAlertList">
+                        <div class="empty-mini"><span class="spinner"></span> Loading alerts…</div>
+                    </div>
+                </article>
+            </section>
+
+            <!-- ============================================================
+                 PAGE 2: SERVERS
+                 ============================================================ -->
+            <section class="page" id="page-servers" data-page="servers">
+                <div class="page-header">
+                    <div>
+                        <h2>Servers</h2>
+                        <p>Monitor and manage your registered server instances.</p>
+                    </div>
+                    <div class="page-header-actions">
+                        <button class="btn btn--primary" id="addServerBtn">
+                            <i data-lucide="plus"></i> Add Server
+                        </button>
+                    </div>
+                </div>
+
+                <div class="grid grid--3">
+                    <article class="stat-card stat-card--compact">
+                        <div class="stat-icon stat-icon--blue"><i data-lucide="server"></i></div>
+                        <div class="stat-body">
+                            <span class="stat-label">Total Servers</span>
+                            <span class="stat-value skeleton" id="srvTotal">—</span>
+                        </div>
+                    </article>
+                    <article class="stat-card stat-card--compact">
+                        <div class="stat-icon stat-icon--green"><i data-lucide="circle-check"></i></div>
+                        <div class="stat-body">
+                            <span class="stat-label">Online Servers</span>
+                            <span class="stat-value skeleton" id="srvOnline">—</span>
+                        </div>
+                    </article>
+                    <article class="stat-card stat-card--compact">
+                        <div class="stat-icon stat-icon--red"><i data-lucide="circle-x"></i></div>
+                        <div class="stat-body">
+                            <span class="stat-label">Offline Servers</span>
+                            <span class="stat-value skeleton" id="srvOffline">—</span>
+                        </div>
+                    </article>
+                </div>
+
+                <article class="card table-card">
+                    <div class="toolbar">
+                        <div class="input-icon">
+                            <i data-lucide="search"></i>
+                            <input type="search" id="srvSearch" placeholder="Search by server name or IP address" autocomplete="off">
+                        </div>
+                        <select id="srvStatus" class="select" aria-label="Filter by status">
+                            <option value="all">All statuses</option>
+                            <option value="online">Online</option>
+                            <option value="offline">Offline</option>
+                            <option value="healthy">Healthy</option>
+                            <option value="warning">Warning</option>
+                            <option value="critical">Critical</option>
+                        </select>
+                        <select id="srvOs" class="select" aria-label="Filter by operating system">
+                            <option value="all">All operating systems</option>
+                        </select>
+                        <select id="srvSort" class="select" aria-label="Sort servers">
+                            <option value="default">Sort: Default</option>
+                            <option value="cpu-desc">CPU usage: High to low</option>
+                            <option value="cpu-asc">CPU usage: Low to high</option>
+                            <option value="memory-desc">Memory usage: High to low</option>
+                            <option value="memory-asc">Memory usage: Low to high</option>
+                        </select>
+                        <button class="btn btn--ghost btn--sm" id="srvClear"><i data-lucide="x"></i> Clear</button>
+                        <span class="toolbar-count" id="srvCount"></span>
+                    </div>
+                    <div class="table-wrap">
+                        <table class="table">
+                            <thead>
+                            <tr>
+                                <th>Server Name / ID</th>
+                                <th>IP Address</th>
+                                <th>Operating System</th>
+                                <th>Location</th>
+                                <th>CPU</th>
+                                <th>Memory</th>
+                                <th>Disk</th>
+                                <th>Status</th>
+                                <th class="th-action">Action</th>
+                            </tr>
+                            </thead>
+                            <tbody id="srvTable">
+                            <tr class="row-loading"><td colspan="9"><span class="spinner"></span> Loading servers…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </article>
+            </section>
+
+            <!-- ============================================================
+                 PAGE 3: SERVER DETAILS
+                 ============================================================ -->
+            <section class="page" id="page-server" data-page="server">
+                <div class="page-header">
+                    <a href="#/servers" class="btn btn--ghost"><i data-lucide="arrow-left"></i> Back to Servers</a>
+                </div>
+
+                <div id="detailBody">
+                    <article class="card detail-hero">
+                        <div class="detail-title">
+                            <div class="detail-icon"><i data-lucide="server"></i></div>
+                            <div>
+                                <h2 id="dtName" class="skeleton">Loading…</h2>
+                                <span class="mono muted" id="dtId">—</span>
+                            </div>
+                            <span class="badge" id="dtHealth">—</span>
+                        </div>
+                        <dl class="detail-grid">
+                            <div><dt>Server ID</dt><dd class="mono" id="dtIdField">—</dd></div>
+                            <div><dt>IP Address</dt><dd class="mono" id="dtIp">—</dd></div>
+                            <div><dt>Operating System</dt><dd id="dtOs">—</dd></div>
+                            <div><dt>Location</dt><dd id="dtLocation">—</dd></div>
+                            <div><dt>Current Status</dt><dd id="dtStatus">—</dd></div>
+                            <div><dt>Last Heartbeat</dt><dd id="dtHeartbeat">—</dd></div>
+                            <div><dt>Uptime</dt><dd id="dtUptime">—</dd></div>
+                        </dl>
+                    </article>
+
+                    <div class="section-title"><h3>Resource Monitoring</h3><span class="section-hint">Current values</span></div>
+                    <div class="grid grid--5">
+                        <article class="mini-metric" id="dm-cpu">
+                            <div class="mini-head"><span class="res-icon res-icon--blue"><i data-lucide="cpu"></i></span>CPU</div>
+                            <div class="mini-value" data-role="value">—</div>
+                            <div class="progress progress--sm"><div class="progress-bar" data-role="bar"></div></div>
+                            <span class="badge badge--sm" data-role="status">—</span>
+                        </article>
+                        <article class="mini-metric" id="dm-memory">
+                            <div class="mini-head"><span class="res-icon res-icon--purple"><i data-lucide="memory-stick"></i></span>Memory</div>
+                            <div class="mini-value" data-role="value">—</div>
+                            <div class="progress progress--sm"><div class="progress-bar" data-role="bar"></div></div>
+                            <span class="badge badge--sm" data-role="status">—</span>
+                        </article>
+                        <article class="mini-metric" id="dm-disk">
+                            <div class="mini-head"><span class="res-icon res-icon--cyan"><i data-lucide="hard-drive"></i></span>Disk</div>
+                            <div class="mini-value" data-role="value">—</div>
+                            <div class="progress progress--sm"><div class="progress-bar" data-role="bar"></div></div>
+                            <span class="badge badge--sm" data-role="status">—</span>
+                        </article>
+                        <article class="mini-metric" id="dm-up">
+                            <div class="mini-head"><span class="res-icon res-icon--green"><i data-lucide="arrow-up-right"></i></span>Network Upload</div>
+                            <div class="mini-value" data-role="value">—</div>
+                            <span class="mini-sub">Outbound throughput</span>
+                        </article>
+                        <article class="mini-metric" id="dm-down">
+                            <div class="mini-head"><span class="res-icon res-icon--orange"><i data-lucide="arrow-down-left"></i></span>Network Download</div>
+                            <div class="mini-value" data-role="value">—</div>
+                            <span class="mini-sub">Inbound throughput</span>
+                        </article>
+                    </div>
+
+                    <div class="section-title"><h3>Historical Charts</h3><span class="section-hint">Last 1 hour</span></div>
+                    <div class="grid grid--3">
+                        <article class="card chart-card">
+                            <div class="card-head"><div><h4>CPU Utilization History</h4><span class="card-sub">Percent</span></div></div>
+                            <div class="chart-box"><canvas id="dtCpuChart"></canvas></div>
+                        </article>
+                        <article class="card chart-card">
+                            <div class="card-head"><div><h4>Memory Utilization History</h4><span class="card-sub">Percent</span></div></div>
+                            <div class="chart-box"><canvas id="dtMemChart"></canvas></div>
+                        </article>
+                        <article class="card chart-card">
+                            <div class="card-head"><div><h4>Network Activity History</h4><span class="card-sub">Mbps</span></div></div>
+                            <div class="chart-box"><canvas id="dtNetChart"></canvas></div>
+                        </article>
+                    </div>
+
+                    <article class="card">
+                        <div class="card-head">
+                            <div><h4>Server Activity</h4><span class="card-sub">Status changes, warnings, critical events and heartbeats</span></div>
+                        </div>
+                        <ul class="timeline" id="dtActivity">
+                            <li class="empty-mini"><span class="spinner"></span> Loading activity…</li>
+                        </ul>
+                    </article>
+                </div>
+
+                <div class="empty-state hidden" id="detailMissing">
+                    <i data-lucide="server-off"></i>
+                    <h3>Server not found</h3>
+                    <p>The server you are looking for does not exist or is no longer monitored.</p>
+                    <a href="#/servers" class="btn btn--primary"><i data-lucide="arrow-left"></i> Back to Servers</a>
+                </div>
+            </section>
+
+            <!-- ============================================================
+                 PAGE 4: PERFORMANCE
+                 ============================================================ -->
+            <section class="page" id="page-performance" data-page="performance">
+                <div class="page-header">
+                    <div>
+                        <h2>Performance Analytics</h2>
+                        <p>Analyze infrastructure resource utilization over time.</p>
+                    </div>
+                    <div class="page-header-actions">
+                        <select id="perfServer" class="select" aria-label="Select server">
+                            <option value="all">All servers</option>
+                        </select>
+                        <div class="segmented" id="perfRange" role="group" aria-label="Time range">
+                            <button data-range="15m">15m</button>
+                            <button data-range="1h" class="active">1h</button>
+                            <button data-range="6h">6h</button>
+                            <button data-range="24h">24h</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="grid grid--4">
+                    <article class="stat-card stat-card--compact">
+                        <div class="stat-icon stat-icon--blue"><i data-lucide="cpu"></i></div>
+                        <div class="stat-body"><span class="stat-label">Avg CPU</span><span class="stat-value skeleton" id="pfCpuAvg">—</span><span class="stat-desc" id="pfCpuPeak">Peak —</span></div>
+                    </article>
+                    <article class="stat-card stat-card--compact">
+                        <div class="stat-icon stat-icon--purple"><i data-lucide="memory-stick"></i></div>
+                        <div class="stat-body"><span class="stat-label">Avg Memory</span><span class="stat-value skeleton" id="pfMemAvg">—</span><span class="stat-desc" id="pfMemPeak">Peak —</span></div>
+                    </article>
+                    <article class="stat-card stat-card--compact">
+                        <div class="stat-icon stat-icon--cyan"><i data-lucide="hard-drive"></i></div>
+                        <div class="stat-body"><span class="stat-label">Avg Disk</span><span class="stat-value skeleton" id="pfDiskAvg">—</span><span class="stat-desc" id="pfDiskPeak">Peak —</span></div>
+                    </article>
+                    <article class="stat-card stat-card--compact">
+                        <div class="stat-icon stat-icon--green"><i data-lucide="network"></i></div>
+                        <div class="stat-body"><span class="stat-label">Avg Network</span><span class="stat-value skeleton" id="pfNetAvg">—</span><span class="stat-desc" id="pfNetPeak">Peak —</span></div>
+                    </article>
+                </div>
+
+                <div class="grid grid--2">
+                    <article class="card chart-card">
+                        <div class="card-head"><div><h4>CPU Utilization</h4><span class="card-sub" data-role="perf-sub">Percent</span></div></div>
+                        <div class="chart-box chart-box--lg"><canvas id="pfCpuChart"></canvas></div>
+                    </article>
+                    <article class="card chart-card">
+                        <div class="card-head"><div><h4>Memory Utilization</h4><span class="card-sub" data-role="perf-sub">Percent</span></div></div>
+                        <div class="chart-box chart-box--lg"><canvas id="pfMemChart"></canvas></div>
+                    </article>
+                    <article class="card chart-card">
+                        <div class="card-head"><div><h4>Disk Utilization</h4><span class="card-sub" data-role="perf-sub">Percent</span></div></div>
+                        <div class="chart-box chart-box--lg"><canvas id="pfDiskChart"></canvas></div>
+                    </article>
+                    <article class="card chart-card">
+                        <div class="card-head"><div><h4>Network Traffic</h4><span class="card-sub" data-role="perf-sub">Mbps</span></div></div>
+                        <div class="chart-box chart-box--lg"><canvas id="pfNetChart"></canvas></div>
+                    </article>
+                </div>
+            </section>
+
+            <!-- ============================================================
+                 PAGE 5: ALERTS
+                 ============================================================ -->
+            <section class="page" id="page-alerts" data-page="alerts">
+                <div class="page-header">
+                    <div>
+                        <h2>System Alerts</h2>
+                        <p>Monitor infrastructure warnings and critical events.</p>
+                    </div>
+                </div>
+
+                <div class="grid grid--4">
+                    <article class="stat-card stat-card--compact">
+                        <div class="stat-icon stat-icon--blue"><i data-lucide="bell"></i></div>
+                        <div class="stat-body"><span class="stat-label">Total Alerts</span><span class="stat-value skeleton" id="alTotal">—</span><span class="stat-desc">All recorded alerts</span></div>
+                    </article>
+                    <article class="stat-card stat-card--compact">
+                        <div class="stat-icon stat-icon--red"><i data-lucide="octagon-alert"></i></div>
+                        <div class="stat-body"><span class="stat-label">Critical Alerts</span><span class="stat-value skeleton" id="alCritical">—</span><span class="stat-desc">Unresolved critical</span></div>
+                    </article>
+                    <article class="stat-card stat-card--compact">
+                        <div class="stat-icon stat-icon--orange"><i data-lucide="triangle-alert"></i></div>
+                        <div class="stat-body"><span class="stat-label">Warning Alerts</span><span class="stat-value skeleton" id="alWarning">—</span><span class="stat-desc">Unresolved warnings</span></div>
+                    </article>
+                    <article class="stat-card stat-card--compact">
+                        <div class="stat-icon stat-icon--green"><i data-lucide="circle-check-big"></i></div>
+                        <div class="stat-body"><span class="stat-label">Resolved Alerts</span><span class="stat-value skeleton" id="alResolved">—</span><span class="stat-desc">Closed by an administrator</span></div>
+                    </article>
+                </div>
+
+                <article class="card table-card">
+                    <div class="toolbar">
+                        <select id="alSeverity" class="select" aria-label="Filter by severity">
+                            <option value="all">All severities</option>
+                            <option value="critical">Critical</option>
+                            <option value="warning">Warning</option>
+                            <option value="info">Informational</option>
+                        </select>
+                        <select id="alServer" class="select" aria-label="Filter by server">
+                            <option value="all">All servers</option>
+                        </select>
+                        <select id="alStatus" class="select" aria-label="Filter by status">
+                            <option value="all">All statuses</option>
+                            <option value="active">Active</option>
+                            <option value="resolved">Resolved</option>
+                        </select>
+                        <button class="btn btn--ghost btn--sm" id="alClear"><i data-lucide="x"></i> Clear</button>
+                        <span class="toolbar-count" id="alCount"></span>
+                    </div>
+                    <div class="table-wrap">
+                        <table class="table">
+                            <thead>
+                            <tr>
+                                <th>Alert ID</th>
+                                <th>Alert Title</th>
+                                <th>Server</th>
+                                <th>Severity</th>
+                                <th>Description</th>
+                                <th>Timestamp</th>
+                                <th>Status</th>
+                                <th class="th-action">Action</th>
+                            </tr>
+                            </thead>
+                            <tbody id="alTable">
+                            <tr class="row-loading"><td colspan="8"><span class="spinner"></span> Loading alerts…</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </article>
+            </section>
+
+            <!-- ============================================================
+                 PAGE 6: SETTINGS
+                 ============================================================ -->
+            <section class="page" id="page-settings" data-page="settings">
+                <div class="page-header">
+                    <div>
+                        <h2>Settings</h2>
+                        <p>Configure dashboard behaviour and review application information.</p>
+                    </div>
+                </div>
+
+                <div class="grid grid--2 grid--align-start">
+                    <article class="card">
+                        <div class="card-head"><div><h4>Dashboard Preferences</h4><span class="card-sub">Applied immediately after saving</span></div></div>
+                        <form id="settingsForm" class="settings-form">
+                            <div class="setting-row">
+                                <div>
+                                    <label for="setAutoRefresh" class="setting-label">Automatic refresh</label>
+                                    <p class="setting-help">Reload dashboard data in the background.</p>
+                                </div>
+                                <label class="switch">
+                                    <input type="checkbox" id="setAutoRefresh">
+                                    <span class="switch-track"></span>
+                                </label>
+                            </div>
+                            <div class="setting-row">
+                                <div>
+                                    <label for="setInterval" class="setting-label">Refresh interval</label>
+                                    <p class="setting-help">How often data is refreshed automatically.</p>
+                                </div>
+                                <select id="setInterval" class="select">
+                                    <option value="10">Every 10 seconds</option>
+                                    <option value="15">Every 15 seconds</option>
+                                    <option value="30">Every 30 seconds</option>
+                                    <option value="60">Every 1 minute</option>
+                                    <option value="120">Every 2 minutes</option>
+                                </select>
+                            </div>
+                            <div class="setting-row">
+                                <div>
+                                    <label for="setDefaultView" class="setting-label">Default dashboard view</label>
+                                    <p class="setting-help">The page shown when the dashboard is opened.</p>
+                                </div>
+                                <select id="setDefaultView" class="select">
+                                    <option value="overview">Overview</option>
+                                    <option value="servers">Servers</option>
+                                    <option value="performance">Performance</option>
+                                    <option value="alerts">Alerts</option>
+                                </select>
+                            </div>
+                            <div class="form-actions">
+                                <button type="button" class="btn btn--ghost" id="settingsReset">Reset to defaults</button>
+                                <button type="submit" class="btn btn--primary" id="settingsSave"><i data-lucide="save"></i> Save Settings</button>
+                            </div>
+                        </form>
+                    </article>
+
+                    <article class="card">
+                        <div class="card-head"><div><h4>Application Information</h4><span class="card-sub">Runtime details reported by the backend</span></div></div>
+                        <dl class="info-list">
+                            <div><dt>Application name</dt><dd id="infoName">{{ app_name }}</dd></div>
+                            <div><dt>Application version</dt><dd><span class="pill pill--muted" id="infoVersion">v{{ app_version }}</span></dd></div>
+                            <div><dt>Backend status</dt><dd id="infoBackend"><span class="badge">Checking…</span></dd></div>
+                            <div><dt>Backend uptime</dt><dd id="infoUptime">—</dd></div>
+                            <div><dt>Monitored servers</dt><dd id="infoServers">—</dd></div>
+                            <div><dt>Last metrics update</dt><dd id="infoMetrics">—</dd></div>
+                        </dl>
+                        <div class="info-desc">
+                            <span class="setting-label">Application description</span>
+                            <p id="infoDesc">—</p>
+                        </div>
+                    </article>
+                </div>
+            </section>
+        </main>
+    </div>
+</div>
+
+<!-- ====================================================================
+     MODAL: ADD SERVER
+     ==================================================================== -->
+<div class="modal" id="addServerModal" role="dialog" aria-modal="true" aria-labelledby="addServerTitle">
+    <div class="modal-dialog">
+        <div class="modal-head">
+            <div class="modal-head-icon"><i data-lucide="server-cog"></i></div>
+            <div>
+                <h3 id="addServerTitle">Add Demo Server</h3>
+                <p>Register a new simulated server for monitoring.</p>
+            </div>
+            <button class="icon-btn modal-close" data-close-modal aria-label="Close"><i data-lucide="x"></i></button>
+        </div>
+        <form id="addServerForm" novalidate>
+            <div class="modal-body">
+                <div class="form-error hidden" id="addServerError"></div>
+                <div class="field">
+                    <label for="fName">Server name</label>
+                    <input id="fName" name="name" type="text" placeholder="e.g. Production-Web-02" maxlength="40" required>
+                    <span class="field-hint">Letters, numbers, hyphens, underscores and dots.</span>
+                </div>
+                <div class="field">
+                    <label for="fIp">IP address</label>
+                    <input id="fIp" name="ip_address" type="text" placeholder="e.g. 10.0.1.50" required>
+                </div>
+                <div class="field-row">
+                    <div class="field">
+                        <label for="fOs">Operating system</label>
+                        <select id="fOs" name="operating_system" class="select" required>
+                            {% for os_name in operating_systems %}
+                            <option value="{{ os_name }}">{{ os_name }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="fLocation">Location</label>
+                        <input id="fLocation" name="location" type="text" list="locationOptions" placeholder="e.g. Mumbai (ap-south-1)" maxlength="60" required>
+                        <datalist id="locationOptions">
+                            <option value="Mumbai (ap-south-1)">
+                            <option value="Singapore (ap-southeast-1)">
+                            <option value="Frankfurt (eu-central-1)">
+                            <option value="N. Virginia (us-east-1)">
+                            <option value="Oregon (us-west-2)">
+                            <option value="London (eu-west-2)">
+                        </datalist>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-foot">
+                <button type="button" class="btn btn--ghost" data-close-modal>Cancel</button>
+                <button type="submit" class="btn btn--primary" id="addServerSubmit"><i data-lucide="plus"></i> Add Server</button>
+            </div>
+        </form>
+    </div>
+</div>
+
+<!-- ====================================================================
+     MODAL: ALERT DETAILS
+     ==================================================================== -->
+<div class="modal" id="alertModal" role="dialog" aria-modal="true" aria-labelledby="alertModalTitle">
+    <div class="modal-dialog">
+        <div class="modal-head">
+            <div class="modal-head-icon" id="alertModalIcon"><i data-lucide="bell-ring"></i></div>
+            <div>
+                <h3 id="alertModalTitle">Alert details</h3>
+                <p class="mono" id="alertModalId">—</p>
+            </div>
+            <button class="icon-btn modal-close" data-close-modal aria-label="Close"><i data-lucide="x"></i></button>
+        </div>
+        <div class="modal-body">
+            <dl class="info-list" id="alertModalBody"></dl>
+        </div>
+        <div class="modal-foot">
+            <a href="#" class="btn btn--ghost" id="alertModalServer"><i data-lucide="server"></i> View Server</a>
+            <button class="btn btn--success" id="alertModalResolve"><i data-lucide="check"></i> Mark as Resolved</button>
+        </div>
+    </div>
+</div>
+
+<!-- Toast notifications -->
+<div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js"></script>
+<script src="/static/js/script.js"></script>
+</body>
+</html>
