@@ -118,17 +118,19 @@ function fmtPct(value) {
 function fmtMbps(value) {
     if (value === null || value === undefined) return '—';
     if (value >= 1000) return `${(value / 1000).toFixed(2)} Gbps`;
-    return `${Number(value).toFixed(1)} Mbps`;
+    return `${Number(value).toFixed(value < 1 ? 2 : 1)} Mbps`;
 }
 
 function fmtMbpsParts(value) {
     if (value === null || value === undefined) return { num: '—', unit: '' };
     if (value >= 1000) return { num: (value / 1000).toFixed(2), unit: 'Gbps' };
-    return { num: Number(value).toFixed(1), unit: 'Mbps' };
+    return { num: Number(value).toFixed(value < 1 ? 2 : 1), unit: 'Mbps' };
 }
 
 function fmtAxisMbps(value) {
-    return value >= 1000 ? `${(value / 1000).toFixed(1)}G` : `${Math.round(value)}`;
+    if (value >= 1000) return `${(value / 1000).toFixed(1)}G`;
+    if (value >= 10 || value === 0) return `${Math.round(value)}`;
+    return `${+Number(value).toFixed(value < 1 ? 2 : 1)}`;  // idle links carry well under 1 Mbps
 }
 
 function fmtTime(iso, withSeconds = false) {

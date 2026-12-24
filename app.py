@@ -4,27 +4,33 @@ ServerPulse – Server Health Monitoring Dashboard
 
 A single FastAPI application that:
 
-* simulates a fleet of servers and keeps their metrics in memory,
-* updates those metrics gradually in a background task,
+* reads real CPU, memory, disk, network and uptime figures from the machine it
+  runs on (for example your EC2 instance) every 10 seconds,
+* keeps those readings in memory as history for the charts,
 * raises (and de-duplicates) alerts when thresholds are breached,
 * exposes a JSON REST API under /api, and
 * serves the dashboard UI with Jinja2 templates and static files.
 
-No database, no authentication, no external services.
+No database and no authentication.
 """
 
 from __future__ import annotations
 
 import asyncio
 import ipaddress
-import random
+import os
+import platform
+import re
+import socket
 import time
+import urllib.request
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
+import psutil
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -39,8 +45,8 @@ APP_NAME = "ServerPulse"
 APP_VERSION = "1.0.0"
 APP_DESCRIPTION = (
     "ServerPulse is a server health monitoring dashboard that tracks CPU, memory, "
-    "disk and network utilisation, availability and alerts for a fleet of "
-    "simulated servers from one centralised interface."
+    "disk and network utilisation, availability and alerts of the machine it "
+    "runs on, using real readings from the operating system."
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -80,10 +86,6 @@ OPERATING_SYSTEMS = [
 def iso(ts: float) -> str:
     """Epoch seconds -> ISO-8601 UTC string."""
     return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def clamp(value: float, low: float, high: float) -> float:
-    return max(low, min(high, value))
 
 
 def metric_level(metric: str, value: Optional[float]) -> str:
@@ -229,59 +231,204 @@ class MetricHistory(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Simulation profiles for the initial fleet
+# Real host metrics
 #
-# Each metric has a target value the simulated value drifts towards. "changes"
-# moves those targets at a point in the past, so the 24-hour history shows how
-# each condition developed (for example the API server's CPU ramping up).
+# Everything below is read from the machine ServerPulse runs on (your EC2
+# instance): the same kernel counters that `top`, `free -m`, `df -h`,
+# `cat /proc/net/dev` and `uptime` show in a terminal, read through psutil.
+# Instance details (ID, IP, Availability Zone) come from the EC2 instance
+# metadata service at 169.254.169.254.
 # ---------------------------------------------------------------------------
 
-INITIAL_SERVERS = [
-    {   # Healthy server
-        "name": "Production-Web-01", "ip": "10.0.1.11", "os": "Ubuntu 24.04 LTS",
-        "location": "Mumbai (ap-south-1)",
-        "targets": {"cpu": 34, "memory": 52, "disk": 46, "up": 85, "down": 210},
-        "changes": [],
-        "offline_minutes_ago": None,
-    },
-    {   # High CPU server
-        "name": "Production-API-01", "ip": "10.0.1.24", "os": "Amazon Linux 2023",
-        "location": "Mumbai (ap-south-1)",
-        "targets": {"cpu": 48, "memory": 66, "disk": 58, "up": 140, "down": 160},
-        "changes": [(130, {"cpu": 91, "memory": 79})],
-        "offline_minutes_ago": None,
-    },
-    {   # High memory server
-        "name": "Database-Server-01", "ip": "10.0.2.15", "os": "Red Hat Enterprise Linux 9",
-        "location": "Singapore (ap-southeast-1)",
-        "targets": {"cpu": 52, "memory": 81, "disk": 79, "up": 60, "down": 95},
-        "changes": [(310, {"memory": 93.5, "disk": 84})],
-        "offline_minutes_ago": None,
-    },
-    {   # High disk usage server
-        "name": "Staging-Server-01", "ip": "10.0.3.31", "os": "Debian 12",
-        "location": "Frankfurt (eu-central-1)",
-        "targets": {"cpu": 26, "memory": 44, "disk": 86, "up": 22, "down": 40},
-        "changes": [(540, {"disk": 94.5})],
-        "offline_minutes_ago": None,
-    },
-    {   # Offline server
-        "name": "Development-Server-01", "ip": "10.0.4.42", "os": "Ubuntu 22.04 LTS",
-        "location": "N. Virginia (us-east-1)",
-        "targets": {"cpu": 22, "memory": 38, "disk": 41, "up": 12, "down": 18},
-        "changes": [],
-        "offline_minutes_ago": 27,
-    },
-]
+IMDS_URL = "http://169.254.169.254/latest"
 
-# Random-walk behaviour per metric: (mean reversion per tick, noise)
-DYNAMICS = {
-    "cpu": (0.15, 1.5),
-    "memory": (0.05, 0.6),
-    "disk": (0.02, 0.04),
-    "up": (0.2, 0.08),     # noise for network is relative (8 % of target)
-    "down": (0.2, 0.08),
+REGION_NAMES = {
+    "us-east-1": "N. Virginia", "us-east-2": "Ohio", "us-west-1": "N. California",
+    "us-west-2": "Oregon", "ca-central-1": "Canada Central", "sa-east-1": "São Paulo",
+    "eu-west-1": "Ireland", "eu-west-2": "London", "eu-west-3": "Paris",
+    "eu-central-1": "Frankfurt", "eu-central-2": "Zurich", "eu-north-1": "Stockholm",
+    "eu-south-1": "Milan", "ap-south-1": "Mumbai", "ap-south-2": "Hyderabad",
+    "ap-southeast-1": "Singapore", "ap-southeast-2": "Sydney", "ap-southeast-3": "Jakarta",
+    "ap-northeast-1": "Tokyo", "ap-northeast-2": "Seoul", "ap-northeast-3": "Osaka",
+    "ap-east-1": "Hong Kong", "me-south-1": "Bahrain", "me-central-1": "UAE",
+    "af-south-1": "Cape Town",
 }
+
+# Virtual interfaces are skipped so traffic is not counted twice (loopback,
+# the Docker bridge and the per-container veth pairs).
+SKIP_INTERFACE_PREFIXES = ("lo", "docker", "veth", "br-", "virbr", "cni", "flannel", "utun", "awdl", "llw", "gif", "stf", "anpi", "bridge", "ap")
+
+
+def _imds_get(path: str, token: Optional[str]) -> Optional[str]:
+    headers = {"X-aws-ec2-metadata-token": token} if token else {}
+    try:
+        req = urllib.request.Request(f"{IMDS_URL}/{path}", headers=headers)
+        with urllib.request.urlopen(req, timeout=1) as resp:
+            return resp.read().decode().strip() or None
+    except Exception:
+        return None
+
+
+def read_instance_identity() -> dict:
+    """Name, IP, OS and location of this machine, from EC2 metadata when available."""
+    token = None
+    try:  # IMDSv2 session token (falls back to IMDSv1 if this fails)
+        req = urllib.request.Request(f"{IMDS_URL}/api/token", method="PUT",
+                                     headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600"})
+        with urllib.request.urlopen(req, timeout=1) as resp:
+            token = resp.read().decode().strip()
+    except Exception:
+        pass
+
+    instance_id = _imds_get("meta-data/instance-id", token)
+    on_ec2 = instance_id is not None
+
+    name = os.environ.get("SERVER_NAME")
+    if not name and on_ec2:
+        name = _imds_get("meta-data/tags/instance/Name", token)  # needs "tags in metadata" enabled
+    if not name and on_ec2:
+        # The instance's own host name (inside Docker, gethostname() is the container ID).
+        hostname = _imds_get("meta-data/local-hostname", token)
+        name = hostname.split(".")[0] if hostname else None
+    if not name:
+        name = socket.gethostname().split(".")[0]
+
+    ip_address = None
+    if on_ec2:
+        ip_address = _imds_get("meta-data/public-ipv4", token) or _imds_get("meta-data/local-ipv4", token)
+    if not ip_address:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("8.8.8.8", 80))  # no packet is sent; only picks the outbound interface
+                ip_address = s.getsockname()[0]
+        except OSError:
+            ip_address = "127.0.0.1"
+
+    if on_ec2:
+        zone = _imds_get("meta-data/placement/availability-zone", token) or ""
+        region = _imds_get("meta-data/placement/region", token) or zone[:-1]
+        location = f"{REGION_NAMES.get(region, region)} ({zone or region})"
+    else:
+        location = "Local machine"
+
+    return {
+        "id": instance_id or "srv-001",
+        "name": name,
+        "ip_address": ip_address,
+        "operating_system": read_os_name(),
+        "location": location,
+        "instance_type": _imds_get("meta-data/instance-type", token) if on_ec2 else None,
+    }
+
+
+def _pretty_name(path: str) -> Optional[str]:
+    try:
+        for line in Path(path).read_text().splitlines():
+            if line.startswith("PRETTY_NAME="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return None
+
+
+def os_from_kernel() -> Optional[str]:
+    """Host distribution worked out from the kernel build string in /proc/version.
+
+    A container shares the host's kernel, so this names the EC2 instance's OS
+    (for example Amazon Linux 2023), not the container image's Debian.
+    """
+    try:
+        version = Path("/proc/version").read_text()
+    except OSError:
+        return None
+    release = platform.release()
+    if "amzn2023" in version:
+        return "Amazon Linux 2023"
+    if "amzn2" in version:
+        return "Amazon Linux 2"
+    match = re.search(r"\.el(\d+)", release)
+    if match:
+        return f"Red Hat Enterprise Linux {match.group(1)}"
+    if "Ubuntu" in version or "ubuntu" in version:
+        match = re.search(r"~(\d{2}\.\d{2})", version)  # e.g. "#14~24.04.1-Ubuntu"
+        if not match:
+            match = re.search(r"ubuntu\d*~(\d{2}\.\d{2})", version)
+        if not match:  # compiler version in the build string tells the release
+            gcc = re.search(r"\(Ubuntu (\d+)\.", version)
+            releases = {"9": "Ubuntu 20.04 LTS", "11": "Ubuntu 22.04 LTS", "12": "Ubuntu 22.04 LTS",
+                        "13": "Ubuntu 24.04 LTS", "14": "Ubuntu 24.10"}
+            return releases.get(gcc.group(1), "Ubuntu") if gcc else "Ubuntu"
+        number = match.group(1)
+        lts = number.endswith(".04") and int(number[:2]) % 2 == 0
+        return f"Ubuntu {number}{' LTS' if lts else ''}"
+    if "Debian" in version or "debian" in version:
+        major = ".".join(release.split(".")[:2])
+        debian = {"6.12": "13", "6.1": "12", "5.10": "11", "4.19": "10"}
+        return f"Debian {debian[major]}" if major in debian else "Debian"
+    return f"Linux {release.split('-')[0]}"
+
+
+def running_in_container() -> bool:
+    return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+
+
+def read_os_name() -> str:
+    """The host's operating system name."""
+    if platform.system() == "Darwin":
+        return f"macOS {platform.mac_ver()[0]}"
+    if running_in_container():
+        # The container's own /etc/os-release describes the image, not the host.
+        return _pretty_name("/host/etc/os-release") or os_from_kernel() or _pretty_name("/etc/os-release") or "Linux"
+    return _pretty_name("/etc/os-release") or os_from_kernel() or f"{platform.system()} {platform.release()}"
+
+
+def disk_path() -> str:
+    if os.environ.get("DISK_PATH"):
+        return os.environ["DISK_PATH"]
+    if platform.system() == "Darwin" and Path("/System/Volumes/Data").exists():
+        return "/System/Volumes/Data"  # the macOS volume that actually holds user data
+    return "/"
+
+
+class HostCollector:
+    """Takes one reading of CPU, memory, disk and network usage per call."""
+
+    def __init__(self) -> None:
+        self.disk_path = disk_path()
+        self._net_prev: Optional[tuple[float, int, int]] = None
+
+    def _net_bytes(self) -> tuple[int, int]:
+        sent = recv = 0
+        for nic, c in psutil.net_io_counters(pernic=True).items():
+            if nic.startswith(SKIP_INTERFACE_PREFIXES):
+                continue
+            sent += c.bytes_sent
+            recv += c.bytes_recv
+        return sent, recv
+
+    def prime(self) -> None:
+        """First call for CPU and network only sets a baseline, so take it once at startup."""
+        psutil.cpu_percent(interval=None)
+        sent, recv = self._net_bytes()
+        self._net_prev = (time.time(), sent, recv)
+
+    def sample(self) -> dict:
+        now = time.time()
+        sent, recv = self._net_bytes()
+        upload = download = 0.0
+        if self._net_prev:
+            t0, s0, r0 = self._net_prev
+            elapsed = max(now - t0, 1e-6)
+            upload = max(0, sent - s0) * 8 / elapsed / 1_000_000      # bytes -> megabits per second
+            download = max(0, recv - r0) * 8 / elapsed / 1_000_000
+        self._net_prev = (now, sent, recv)
+        return {
+            "cpu": round(psutil.cpu_percent(interval=None), 1),       # % since the previous reading
+            "memory": round(psutil.virtual_memory().percent, 1),      # (total - available) / total
+            "disk": round(psutil.disk_usage(self.disk_path).percent, 1),
+            "network_upload": round(upload, 2),
+            "network_download": round(download, 2),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -290,10 +437,10 @@ DYNAMICS = {
 
 
 class MonitoringState:
-    """Holds servers, history, alerts and settings, and advances the simulation.
+    """Holds servers, history, alerts and settings, and records real readings.
 
     Every method runs on the asyncio event loop (the API handlers are async and
-    the simulator is an asyncio task), so no locking is required.
+    the collector is an asyncio task), so no locking is required.
     """
 
     def __init__(self) -> None:
@@ -305,7 +452,9 @@ class MonitoringState:
         self.activity: dict[str, deque] = {}
         self.levels: dict[tuple[str, str], str] = {}  # (server_id, metric) -> current level
         self.settings = Settings()
-        self._server_seq = 0
+        self.collector = HostCollector()
+        self.local_id: Optional[str] = None       # id of the machine this app runs on
+        self._server_seq = 1
         self._alert_seq = 1000
         self.last_tick = 0.0
 
@@ -321,24 +470,22 @@ class MonitoringState:
 
     # -- server creation -------------------------------------------------------------
 
-    def _new_server(self, name: str, ip: str, os_name: str, location: str,
-                    targets: dict, created_at: float) -> dict:
-        server_id = self._next_server_id()
+    def _new_server(self, server_id: str, name: str, ip: str, os_name: str, location: str,
+                    online: bool, created_at: float) -> dict:
         server = {
             "id": server_id,
             "name": name,
             "ip_address": ip,
             "operating_system": os_name,
             "location": location,
-            "status": "online",
-            "targets": dict(targets),
-            "cpu": round(float(targets["cpu"]), 1),
-            "memory": round(float(targets["memory"]), 1),
-            "disk": round(float(targets["disk"]), 1),
-            "network_upload": round(float(targets["up"]), 1),
-            "network_download": round(float(targets["down"]), 1),
+            "status": "online" if online else "offline",
+            "cpu": None,
+            "memory": None,
+            "disk": None,
+            "network_upload": 0.0,
+            "network_download": 0.0,
             "last_heartbeat": created_at,
-            "online_since": created_at,
+            "online_since": None,
             "created_at": created_at,
         }
         self.servers[server_id] = server
@@ -349,51 +496,22 @@ class MonitoringState:
         return server
 
     def bootstrap(self) -> None:
-        """Create the initial fleet and back-fill 24 hours of history."""
+        """Register this machine and take its first real reading.
+
+        Blocking (metadata lookups and a one-second CPU baseline), so it is run in a
+        worker thread at startup. History starts now: nothing is back-filled.
+        """
+        identity = read_instance_identity()
+        self.collector.prime()
+        time.sleep(1)
         now = time.time()
-        start = now - HISTORY_SECONDS
-        plans = []
-        for spec in INITIAL_SERVERS:
-            server = self._new_server(spec["name"], spec["ip"], spec["os"], spec["location"],
-                                      spec["targets"], start)
-            self._log(server["id"], "info", "Monitoring agent connected", start)
-            changes = [(now - minutes * 60, targets) for minutes, targets in spec["changes"]]
-            offline_at = (now - spec["offline_minutes_ago"] * 60
-                          if spec["offline_minutes_ago"] is not None else None)
-            plans.append((server, changes, offline_at))
-
-        tick = start
-        while tick <= now:
-            for server, changes, offline_at in plans:
-                for change_at, targets in changes:
-                    if change_at <= tick < change_at + TICK_SECONDS:
-                        server["targets"].update(targets)
-                if offline_at is not None and server["status"] == "online" and tick >= offline_at:
-                    self._set_offline(server, tick, reason="Heartbeat lost: no response from monitoring agent")
-            self._advance(tick)
-            tick += TICK_SECONDS
-
-        self._seed_past_incidents(now)
-
-    def _seed_past_incidents(self, now: float) -> None:
-        """A few historical, already-resolved alerts so the alert history is not empty."""
-        past = [
-            ("Production-Web-01", "cpu", "warning", "High CPU Usage",
-             "CPU utilization reached 78.4% during a traffic spike.", 19 * 3600, 18.5 * 3600),
-            ("Database-Server-01", "info", "info", "Scheduled Backup Completed",
-             "Nightly database backup completed successfully in 14 minutes.", 15 * 3600, 14.9 * 3600),
-            ("Staging-Server-01", "memory", "warning", "Elevated Memory Usage",
-             "Memory utilization reached 77.2% during an integration test run.", 11 * 3600, 10.6 * 3600),
-            ("Production-API-01", "info", "info", "Deployment Completed",
-             "Application release deployed and health checks passed.", 6 * 3600, 5.9 * 3600),
-        ]
-        by_name = {s["name"]: s for s in self.servers.values()}
-        for name, metric, severity, title, description, ago, resolved_ago in past:
-            server = by_name[name]
-            alert = self._create_alert(server, metric, severity, title, description, now - ago)
-            alert["resolved"] = True
-            alert["resolved_at"] = now - resolved_ago
-        self.alerts.sort(key=lambda a: a["timestamp"])
+        server = self._new_server(identity["id"], identity["name"], identity["ip_address"],
+                                  identity["operating_system"], identity["location"], True, now)
+        server["online_since"] = psutil.boot_time()  # real system uptime
+        self.local_id = server["id"]
+        details = f" ({identity['instance_type']})" if identity["instance_type"] else ""
+        self._log(server["id"], "info", f"Monitoring agent started on {server['name']}{details}", now)
+        self._advance(now)
 
     def add_server(self, payload: ServerCreate) -> dict:
         names = {s["name"].lower() for s in self.servers.values()}
@@ -403,54 +521,39 @@ class MonitoringState:
         if payload.ip_address in ips:
             raise HTTPException(status.HTTP_409_CONFLICT, f"IP address {payload.ip_address} is already registered")
 
+        # ServerPulse only measures the machine it runs on, so a registered server
+        # stays offline (no metrics) rather than showing invented numbers.
         now = time.time()
-        targets = {
-            "cpu": random.uniform(18, 45),
-            "memory": random.uniform(30, 60),
-            "disk": random.uniform(25, 60),
-            "up": random.uniform(15, 90),
-            "down": random.uniform(25, 150),
-        }
-        server = self._new_server(payload.name, payload.ip_address, payload.operating_system,
-                                  payload.location, targets, now)
-        self._log(server["id"], "info", "Server registered and monitoring agent connected", now)
+        server = self._new_server(self._next_server_id(), payload.name, payload.ip_address,
+                                  payload.operating_system, payload.location, False, now)
+        self._log(server["id"], "info", "Server registered. No metrics yet: no monitoring agent is reporting from this server", now)
         self._create_alert(server, "info", "info", "New Server Registered",
-                           f"{server['name']} ({server['ip_address']}) was added to monitoring.", now)
-        # Start its history with the current values so charts have a first point.
+                           f"{server['name']} ({server['ip_address']}) was added to monitoring. "
+                           "It shows as offline until a monitoring agent reports from it.", now)
         self._record_point(server)
         return server
 
-    # -- simulation --------------------------------------------------------------------
+    # -- collection --------------------------------------------------------------------
 
     def tick(self) -> None:
         self._advance(time.time())
 
     def _advance(self, now: float) -> None:
+        local = self.servers.get(self.local_id) if self.local_id else None
+        if local:
+            try:
+                local.update(self.collector.sample())
+                local["last_heartbeat"] = now
+                self._evaluate_thresholds(local, now)
+            except Exception as exc:  # keep the previous reading if one read fails
+                print(f"[serverpulse] metrics read failed: {exc!r}")
         self.ticks.append(now)
         for server in self.servers.values():
-            if server["status"] == "online":
-                self._step_metrics(server)
-                server["last_heartbeat"] = now
-                self._evaluate_thresholds(server, now)
             self._record_point(server)
         self.last_tick = now
 
-    @staticmethod
-    def _walk(current: float, target: float, reversion: float, noise: float) -> float:
-        return current + (target - current) * reversion + random.gauss(0, noise)
-
-    def _step_metrics(self, server: dict) -> None:
-        targets = server["targets"]
-        for metric in ("cpu", "memory", "disk"):
-            reversion, noise = DYNAMICS[metric]
-            server[metric] = round(clamp(self._walk(server[metric], targets[metric], reversion, noise), 0.5, 99.5), 1)
-        for key, target_key in (("network_upload", "up"), ("network_download", "down")):
-            reversion, noise = DYNAMICS[target_key]
-            target = targets[target_key]
-            server[key] = round(max(0.0, self._walk(server[key], target, reversion, noise * target)), 1)
-
     def _record_point(self, server: dict) -> None:
-        online = server["status"] == "online"
+        online = server["status"] == "online" and server["cpu"] is not None
         self.history[server["id"]].append((
             server["cpu"] if online else None,
             server["memory"] if online else None,
@@ -458,17 +561,6 @@ class MonitoringState:
             server["network_upload"] if online else None,
             server["network_download"] if online else None,
         ))
-
-    def _set_offline(self, server: dict, when: float, reason: str) -> None:
-        server["status"] = "offline"
-        server["online_since"] = None
-        server["network_upload"] = 0.0
-        server["network_download"] = 0.0
-        self._log(server["id"], "status", "Status changed: Online → Offline", when)
-        self._log(server["id"], "critical", reason, when)
-        if not self._open_alert(server["id"], "availability"):
-            self._create_alert(server, "availability", "critical", "Server Offline",
-                               f"{server['name']} stopped sending heartbeats and is unreachable. {reason}.", when)
 
     # -- alerts ------------------------------------------------------------------------
 
@@ -632,16 +724,16 @@ class MonitoringState:
                 sums["up"].append(sum(tick_up) if aggregate else tick_up[0])
                 sums["down"].append(sum(tick_down) if aggregate else tick_down[0])
 
-            def avg(values: list[float]) -> Optional[float]:
-                return round(sum(values) / len(values), 1) if values else None
+            def avg(values: list[float], digits: int = 1) -> Optional[float]:
+                return round(sum(values) / len(values), digits) if values else None
 
             out_points.append({
                 "timestamp": iso(ticks[b_end - 1]),
                 "cpu": avg(sums["cpu"]),
                 "memory": avg(sums["memory"]),
                 "disk": avg(sums["disk"]),
-                "network_upload": avg(sums["up"]),
-                "network_download": avg(sums["down"]),
+                "network_upload": avg(sums["up"], 2),
+                "network_download": avg(sums["down"], 2),
             })
 
         return {
@@ -654,20 +746,20 @@ class MonitoringState:
 state = MonitoringState()
 
 
-async def simulator() -> None:
-    """Background task: advance the simulation every TICK_SECONDS."""
+async def collector() -> None:
+    """Background task: take a real reading every TICK_SECONDS."""
     while True:
         await asyncio.sleep(TICK_SECONDS)
         try:
             state.tick()
-        except Exception as exc:  # keep the simulator alive whatever happens
-            print(f"[serverpulse] simulator error: {exc!r}")
+        except Exception as exc:  # keep the collector alive whatever happens
+            print(f"[serverpulse] collector error: {exc!r}")
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    state.bootstrap()
-    task = asyncio.create_task(simulator())
+    await asyncio.to_thread(state.bootstrap)
+    task = asyncio.create_task(collector())
     try:
         yield
     finally:
@@ -760,8 +852,8 @@ async def overview():
             "disk": resource("disk"),
         },
         "network": {
-            "upload": round(sum(s["network_upload"] for s in online), 1),
-            "download": round(sum(s["network_download"] for s in online), 1),
+            "upload": round(sum(s["network_upload"] for s in online), 2),
+            "download": round(sum(s["network_download"] for s in online), 2),
             "unit": "Mbps",
         },
         "thresholds": {m: {"warning": w, "critical": c} for m, (w, c) in THRESHOLDS.items()},

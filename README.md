@@ -15,21 +15,22 @@ ServerPulse gives administrators and DevOps engineers a single view of their ser
 
 ## 2. Project Description
 
-ServerPulse is a **demonstration application**. All monitoring data is simulated by the Python backend, so it does not connect to real servers, AWS EC2 instances or external monitoring services.
+ServerPulse shows **real data from the machine it runs on**, for example an AWS EC2 instance. Every 10 seconds the backend reads the same figures you would see in a terminal:
 
-When the application starts, it registers five demo servers, each representing a different infrastructure condition:
+| Dashboard value | Source | Terminal equivalent |
+|---|---|---|
+| CPU usage | `/proc/stat` | `top` |
+| Memory usage | `/proc/meminfo` (total − available) | `free -m` |
+| Disk usage | root file system | `df -h /` |
+| Network upload / download | interface byte counters, in Mbps | `cat /proc/net/dev` |
+| Uptime | system boot time | `uptime` |
+| Operating system | `/etc/os-release` | `cat /etc/os-release` |
 
-| Server | Condition |
-|---|---|
-| Production-Web-01 | Healthy |
-| Production-API-01 | High CPU usage |
-| Database-Server-01 | High memory usage |
-| Staging-Server-01 | High disk usage |
-| Development-Server-01 | Offline |
+On EC2, the server ID, public IP address and Availability Zone are read from the instance metadata service, so the server appears with its instance ID (for example `i-0124ffc441105e7a3`). Its name is the instance's `Name` tag when *Allow tags in instance metadata* is enabled on the instance; otherwise it is the instance's host name (for example `ip-172-31-20-15`). Outside EC2, the server ID is `srv-001`.
 
-The backend generates 24 hours of historical metrics at startup and then updates every server's metrics every 10 seconds. Values change gradually from their previous state instead of being random on each request, so the dashboard behaves like a real monitoring tool. Alerts are raised automatically when thresholds are crossed.
+Alerts are raised automatically when a real reading crosses a threshold. History starts when the application starts and is kept in memory for 24 hours; there is no database and no login, so restarting the application clears the history and alerts.
 
-All data is held in memory. There is no database and no login; ServerPulse is a single-administrator application. Restarting the application resets the data.
+Servers added through **Add Server** are registered in the list but show as **Offline** with no metrics, because ServerPulse only measures the machine it runs on.
 
 ## 3. Features
 
@@ -44,7 +45,7 @@ All data is held in memory. There is no database and no login; ServerPulse is a 
 - Search by server name or IP address
 - Filter by status (online, offline, healthy, warning, critical) and operating system
 - Sort by CPU or memory usage
-- Add a demo server through a validated form
+- Register additional servers through a validated form
 
 **Server details**
 - Server information, current status and last heartbeat
@@ -119,14 +120,14 @@ Chart.js, Lucide Icons and the Inter font are loaded from public CDNs, so the br
 │                                  │ every 10 seconds          │
 │                    ┌─────────────┴──────────────┐            │
 │                    │  Background metric         │            │
-│                    │  simulator (asyncio task)  │            │
+│                    │  collector (psutil, OS)    │            │
 │                    └────────────────────────────┘            │
 └──────────────────────────────────────────────────────────────┘
                  One process · one container · port 8000
 ```
 
 - **FastAPI** serves the HTML page (Jinja2), the static files and the JSON API from one application.
-- **The simulator** runs as a background task inside the same process and updates every server's metrics, history and alerts every 10 seconds.
+- **The collector** runs as a background task inside the same process. Every 10 seconds it reads real CPU, memory, disk and network usage from the operating system with psutil, and updates the history and alerts.
 - **The frontend** is a single page. It uses hash-based navigation (`#/overview`, `#/servers/srv-001`, …), loads all data with the Fetch API and redraws the charts on every refresh.
 
 ## 6. Folder Structure
@@ -147,7 +148,7 @@ serverpulse/
 ├── templates/
 │   └── index.html             # Dashboard page rendered by Jinja2
 │
-├── app.py                     # FastAPI app, simulator, alerts and REST API
+├── app.py                     # FastAPI app, metric collector, alerts and REST API
 │
 ├── requirements.txt           # Python dependencies
 │
@@ -203,9 +204,10 @@ Dependencies installed (`requirements.txt`):
 fastapi==0.168.4
 uvicorn==0.58.0
 jinja2==3.1.6
+psutil==7.2.2
 ```
 
-Pydantic is installed automatically as a dependency of FastAPI.
+Pydantic is installed automatically as a dependency of FastAPI. psutil reads CPU, memory, disk and network usage from the operating system.
 
 ## 10. Running the Application
 
@@ -238,7 +240,7 @@ Base URL: `http://localhost:8000`
 | GET | `/api/health` | Application health status, version and uptime |
 | GET | `/api/overview` | Infrastructure summary: server counts, availability, alerts, average utilization |
 | GET | `/api/servers` | All servers with current metrics and health |
-| POST | `/api/servers` | Add a new demo server |
+| POST | `/api/servers` | Register an additional server |
 | GET | `/api/servers/{server_id}` | One server's details and recent activity |
 | GET | `/api/servers/{server_id}/metrics` | One server's historical metrics |
 | GET | `/api/metrics/history` | Historical metrics for all servers combined |
@@ -278,7 +280,7 @@ curl "http://localhost:8000/api/servers/srv-002/metrics?range=6h"
 # Unresolved critical alerts
 curl "http://localhost:8000/api/alerts?severity=critical&status=active"
 
-# Add a demo server
+# Register an additional server
 curl -X POST http://localhost:8000/api/servers \
   -H "Content-Type: application/json" \
   -d '{"name": "Production-Web-02", "ip_address": "10.0.1.50", "operating_system": "Ubuntu 24.04 LTS", "location": "Mumbai (ap-south-1)"}'
@@ -357,6 +359,8 @@ docker run -d --name serverpulse -p 8000:8000 serverpulse:1.0
 | `--name serverpulse` | Name the container `serverpulse` |
 | `-p 8000:8000` | Map host port 8000 to container port 8000 |
 
+CPU, memory, disk, uptime and the operating system are read for the whole host (your EC2 instance), even from inside the container. Network upload and download count the container's own traffic.
+
 Useful commands:
 
 ```bash
@@ -381,7 +385,7 @@ http://localhost:8000
 |---|---|
 | Overview | `http://localhost:8000/#/overview` |
 | Servers | `http://localhost:8000/#/servers` |
-| Server details | `http://localhost:8000/#/servers/srv-001` |
+| Server details | `http://localhost:8000/#/servers/<server-id>` (instance ID on EC2, `srv-001` elsewhere) |
 | Performance | `http://localhost:8000/#/performance` |
 | Alerts | `http://localhost:8000/#/alerts` |
 | Settings | `http://localhost:8000/#/settings` |
